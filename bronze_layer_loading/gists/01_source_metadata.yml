@@ -1,0 +1,7 @@
+source: customers
+format: parquet
+source_path: /Volumes/landing/crm/customers/
+target_table: bronze.crm.customers
+schema_location: /Volumes/control/schemas/customers/
+checkpoint_location: /Volumes/control/checkpoints/customers/
+readiness: success_file
