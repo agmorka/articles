@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Boring by Design: Good Practices for Loading Data into the Bronze Layer</title>
+</head>
+<body>
+
+<h1>Boring by Design: Good Practices for Loading Data into the Bronze Layer</h1>
+
+<p><em>How a simple loading notebook grew into a process nobody has to worry about</em></p>
+
+<p>In February 2026, I gave a talk at the <a href="https://usergroups.databricks.com/warsaw-databricks-user-group/">Warsaw Databricks User Group</a>, which I co-organize. I showed DUPLO, the framework we built in BEC to load files into the bronze layer using metadata and Auto Loader. This article turns the lessons from that talk into general practices you can use in your own projects. If you want the DUPLO details, you can <a href="https://www.youtube.com/watch?v=UtuZRLDnuNw&amp;t=4s">watch the recording</a>.</p>
+
+<p><strong>TL;DR:</strong> Loading files into the bronze layer should be boring. To get there, run the same loop every time, keep metadata separate from loading logic, never load a partial batch, and decide your rules for schema drift and failures before you need them.</p>
+
+<h2>The night it went wrong</h2>
+
+<p>Imagine this. It is late at night and the loading job fails. (Of course it is at night. Jobs never fail at 11 a.m. on a Tuesday, when everyone is at their desk.) Half of the batch is already in the bronze table. There is a new column that nobody told us about. The person on call opens the logs and tries to answer simple questions:</p>
+
+<ul>
+<li>What was loaded and what was not?</li>
+<li>Is it safe to run the job again, or will we get duplicates?</li>
+<li>Where is the problem: in the files, in the code or in the configuration?</li>
+</ul>
+
+<p>Nobody can answer quickly. And this is one source. Now multiply it by dozens.</p>
+
+<p>It didn't start like this. It started with one notebook.</p>
+
+<h2>Day 1: one table, one notebook</h2>
+
+<p>Loading into the bronze layer looks simple. You take files from the source and write them to Delta tables. No transformations, just the data plus a few technical columns, like the file name or the load date.</p>
+
+<p>For one source, it really is simple. You write a notebook, schedule it, and it works. Nobody worries about it.</p>
+
+<h2>More sources, more copies</h2>
+
+<p>Then the second source comes. And the third. The easiest thing is to copy the notebook and change a few paths. After some time you have ten notebooks that look almost the same, but not exactly. One has a fix that the others don't. Nobody is sure which one is the "right" one.</p>
+
+<p>What helped us was splitting the process into two parts:</p>
+
+<ul>
+<li><strong>Data plane:</strong> reads source files and writes them to Delta tables. It makes no decisions and holds no business rules. It is the same code for every source.</li>
+<li><strong>Control plane:</strong> holds the information about each source: what to load, where it comes from, where it goes, the schema history, the checkpoints and the readiness files.</li>
+</ul>
+
+<p>Each source is described in metadata. For example:</p>
+
+<pre><code>source: customers
+format: parquet
+source_path: /Volumes/landing/crm/customers/
+target_table: bronze.crm.customers
+schema_location: /Volumes/control/schemas/customers/
+checkpoint_location: /Volumes/control/checkpoints/customers/
+readiness: success_file</code></pre>
+
+<p>Now a new source is a new config file, not a new notebook. When something fails, you check one place and you can quickly tell if the problem is a missing file, wrong metadata or a partial batch. And it doesn't matter if you have 5, 50 or 500 sources. The code stays the same. Only the metadata changes.</p>
+
+<h2>The file that came late</h2>
+
+<p>One day the job starts while the source is still writing files. We load half of the batch. The reports downstream are wrong, and nobody notices for a day.</p>
+
+<p>The fix is simple: don't load a batch until you know it is complete. We ask the source to write a readiness file, which we call a success file, when the batch is ready. It is in the same folder as the data files:</p>
+
+<pre><code>landing/crm/customers/2026-12-01/
+  part-0001.parquet
+  part-0002.parquet
+  part-0003.parquet
+  _SUCCESS</code></pre>
+
+<p>Our success file is not empty. It contains the list of data files that belong to the batch:</p>
+
+<pre><code>part-0001.parquet
+part-0002.parquet
+part-0003.parquet</code></pre>
+
+<p>This gives us more than a "ready" signal. We can check that every file from the list is really there. Before loading, we compare the two lists:</p>
+
+<pre><code>def verify_batch(batch_path: str) -&gt; None:
+    files = {f.name for f in dbutils.fs.ls(batch_path)}
+
+    if "_SUCCESS" not in files:
+        raise RuntimeError(f"No success file in {batch_path}. Batch not ready.")
+
+    # The success file lists every data file the source wrote for this batch
+    with open(f"{batch_path}/_SUCCESS") as f:
+        expected = {line.strip() for line in f if line.strip()}
+    missing = expected - files
+
+    if missing:
+        raise RuntimeError(f"Batch {batch_path} is incomplete. Missing: {sorted(missing)}")</code></pre>
+
+<p>The batch folder is in a Unity Catalog volume, so we can read the success file with plain Python <code>open()</code>.</p>
+
+<p>If something is missing, we fail early and don't load anything. Everything is there, or nothing gets loaded.</p>
+
+<p>If you can't get success files from the source, you can still build a similar check against an agreed list of expected files.</p>
+
+<h2>The job that died halfway</h2>
+
+<p>Another day the job crashes after loading five of ten files. Which files are already in the table? If we run everything again, will we get duplicates?</p>
+
+<p>This is where incremental loading with checkpoints helps. We use Auto Loader for it:</p>
+
+<ul>
+<li><strong>Pick a file discovery mode</strong> that fits your volume. Directory listing is easy to start with. File notifications scale better for large volumes.</li>
+<li><strong>Process what is there, then stop.</strong> With the <code>availableNow</code> trigger, Auto Loader processes the new files and stops. It does not run all the time.</li>
+<li><strong>Set checkpoint and schema locations yourself.</strong> Then you know where they are and can check them when something goes wrong.</li>
+</ul>
+
+<p>The checkpoint remembers which files were already loaded. After a crash, you just run the job again. It continues from the sixth file. No guessing.</p>
+
+<p>You can read more in the <a href="https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader/">Auto Loader documentation</a>.</p>
+
+<h2>The column nobody announced</h2>
+
+<p>Then the source adds a new column. Or changes a column type from integer to string. Without telling anyone. (Nobody does it on purpose. They just didn't know someone was reading that file.)</p>
+
+<p>Schema changes will happen. The question is not if, but what you do when they happen. So decide the rules before. There are two schemas to keep in mind: the schema Auto Loader has stored and the schema of the target table. If you keep them aligned, most of the work is done.</p>
+
+<p>Our rules look like this:</p>
+
+<ul>
+<li><strong>New column:</strong> accept it. It usually doesn't break anything downstream. In Auto Loader, this is <code>cloudFiles.schemaEvolutionMode</code> set to <code>addNewColumns</code>, plus <code>mergeSchema</code> on write.</li>
+<li><strong>Changed data type:</strong> rescue the values and fail the run, because a type change can break a lot downstream. The values go to the <code>_rescued_data</code> column, and a check after the load fails the run.</li>
+</ul>
+
+<p>Here is how it can look in code:</p>
+
+<pre><code>from pyspark.sql import functions as F
+
+df = (
+    spark.readStream
+    .format("cloudFiles")
+    .option("cloudFiles.format", "parquet")
+    .option("cloudFiles.schemaLocation", schema_path)
+    .option("cloudFiles.schemaEvolutionMode", "addNewColumns")
+    .option("pathGlobFilter", "*.parquet")  # read data files only, not _SUCCESS
+    .load(source_path)
+    .select(F.lit(run_id).alias("_ingest_run_id"), "*")
+)
+
+(
+    df.writeStream
+    .option("checkpointLocation", checkpoint_path)
+    .option("mergeSchema", "true")  # the target table accepts new columns too
+    .trigger(availableNow=True)
+    .toTable(target_table)
+)</code></pre>
+
+<p>After the load, we check the rescued data for this run. If anything is there, we fail:</p>
+
+<pre><code>rescued_rows = (
+    spark.table(target_table)
+    .filter(F.col("_ingest_run_id") == run_id)
+    .filter(F.col("_rescued_data").isNotNull())
+    .count()
+)
+
+if rescued_rows &gt; 0:
+    raise RuntimeError(f"{rescued_rows} rows with rescued data in {target_table}")</code></pre>
+
+<p><code>_ingest_run_id</code> is a column we add ourselves, so the check reads only this run and not the whole table. We put it first on purpose. By default, Delta collects file statistics for the first 32 columns of a table. With statistics on <code>_ingest_run_id</code>, the check skips all files from older runs, so it stays fast when the table grows. (This works when the table is created by the first load. For an existing table, the column order is already fixed.)</p>
+
+<p>Two things that surprised us:</p>
+
+<ul>
+<li><strong>The job fails when a new column appears, and this is by design.</strong> Auto Loader records the new column and stops. The next run loads the data. So run it from a job with retries, or from an orchestrator that reruns it.</li>
+<li><strong>Auto Loader changes only its own schema.</strong> The target table needs <code>mergeSchema</code> to accept the new column. Otherwise the two schemas drift apart.</li>
+</ul>
+
+<p>Auto Loader has more schema evolution modes than the one we use. You can find all of them in <a href="https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader/schema">Configure schema inference and evolution in Auto Loader</a>.</p>
+
+<p>It is also worth thinking about monitoring. Failing loudly is good, but a report of schema changes can tell you about them before a run fails.</p>
+
+<h2>Putting it together: one boring loop</h2>
+
+<p>Each fix became one step. Together they make one loop that runs the same way every time:</p>
+
+<ol>
+<li><strong>Discover</strong> new batches. Only the ones we haven't loaded before, from the oldest to the newest.</li>
+<li><strong>Verify</strong> that each batch is complete. If not, stop.</li>
+<li><strong>Load</strong> the data with Auto Loader.</li>
+<li><strong>Validate</strong> the result. If there is rescued data, fail. Don't push bad data downstream.</li>
+<li><strong>Archive</strong> the processed files.</li>
+</ol>
+
+<p>In code, the main flow is short:</p>
+
+<pre><code>def run(source_name: str) -&gt; None:
+    config = read_metadata(source_name)  # control plane: what and where
+    batches = discover(config)           # new batches, oldest first
+    verify(batches)                      # fail if any batch is incomplete
+    run_id = load(config)                # Auto Loader picks up only new files
+    validate(config, run_id)             # fail if there is rescued data
+    archive(batches)                     # move files out of the landing zone</code></pre>
+
+<p>The last step, archiving, is easy to skip, but it matters. We move processed files out of the landing zone to an archive location with its own retention period. The landing folder stays clean, it is clear what is still waiting to be loaded, and the cost of listing files stays under control. You can use built-in options for this or write your own move step. Just make sure it runs only after a successful load.</p>
+
+<p>The same loop every time means the same behaviour every time.</p>
+
+<h2>The same night, replayed</h2>
+
+<p>Let's go back to that night. The job fails again. But this time the person on call knows what to do, because the rules are written down:</p>
+
+<ul>
+<li><strong>Job failed in the middle of a batch:</strong> run it again. The checkpoint knows which files were already loaded.</li>
+<li><strong>Missing or partial batch:</strong> do nothing and wait for the rest of the files. The success file check stopped the load before it started.</li>
+<li><strong>New column:</strong> do nothing. The rerun loads the data, because the first run already updated the schema.</li>
+<li><strong>Type change or bad records:</strong> look at the rescued data and talk to the source. The bad data stopped in bronze and didn't go downstream.</li>
+</ul>
+
+<p>It takes ten minutes, not a whole night. Failures still happen. The goal was never zero failures. The goal was zero ambiguity. Every failure is <strong>loud, localized and recoverable</strong>.</p>
+
+<h2>What "no drama" means</h2>
+
+<p>Looking back, this is what we got:</p>
+
+<ul>
+<li><strong>Batch completeness.</strong> Everything is there, or nothing gets loaded.</li>
+<li><strong>Onboarding without new code.</strong> A new table is a configuration change, not a new pipeline.</li>
+<li><strong>Controlled schema drift.</strong> Every schema change has a rule. No surprises.</li>
+<li><strong>Safe restarts.</strong> You don't have to guess what was already processed.</li>
+<li><strong>Explainable runs.</strong> You can trace every file through the whole pipeline.</li>
+</ul>
+
+<h2>Takeaways</h2>
+
+<ol>
+<li><strong>Separate the planes.</strong> The data plane loads. The control plane holds metadata, checkpoints and readiness files.</li>
+<li><strong>Protect batch completeness</strong> with success files. A list of files inside is even better than an empty marker.</li>
+<li><strong>Use incremental ingestion with checkpoints,</strong> so restarts are safe.</li>
+<li><strong>Treat schema drift as a policy,</strong> not a surprise.</li>
+<li><strong>Keep one repeatable loop:</strong> discover, verify, load, validate, archive.</li>
+<li><strong>Write down your failure rules</strong> before you need them.</li>
+</ol>
+
+<p>The result is bronze ingestion that is, as intended, boring, predictable, explainable and safe to scale.</p>
+
+<h2>Resources</h2>
+
+<ul>
+<li><a href="https://www.youtube.com/watch?v=UtuZRLDnuNw">The recording of my talk at the Warsaw Databricks User Group (YouTube)</a></li>
+<li><a href="https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader/">What is Auto Loader? (Databricks docs)</a></li>
+<li><a href="https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader/schema">Configure schema inference and evolution in Auto Loader (Databricks docs)</a></li>
+<li><a href="https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader/options">Auto Loader options (Databricks docs)</a></li>
+<li><a href="https://docs.databricks.com/aws/en/delta/data-skipping">Data skipping (Databricks docs)</a></li>
+</ul>
+
+<hr>
+
+<h2>Join us in Warsaw</h2>
+
+<p>This article started as a talk at the <a href="https://usergroups.databricks.com/warsaw-databricks-user-group/">Warsaw Databricks User Group</a>. We meet regularly to share real stories from Databricks projects, including what worked, what didn't and what we learned. Join the group to get notified about upcoming meetups. If you have a story of your own, we'd love to hear it as a talk.</p>
+
+</body>
+</html>

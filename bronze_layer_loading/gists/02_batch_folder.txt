@@ -1,0 +1,5 @@
+landing/crm/customers/2026-12-01/
+  part-0001.parquet
+  part-0002.parquet
+  part-0003.parquet
+  _SUCCESS
